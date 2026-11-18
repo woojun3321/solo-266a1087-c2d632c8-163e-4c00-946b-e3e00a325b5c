@@ -8,12 +8,20 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from . import __version__
+from .arrivals import ArrivalMonitor
 from .collector import Collector
 from .config import Settings
-from .models import ErrorResponse, StartTaskRequest, TaskState, TaskView
+from .models import (
+    ArrivalRegisterRequest,
+    ArrivalView,
+    ErrorResponse,
+    StartTaskRequest,
+    TaskState,
+    TaskView,
+)
 from .store import utcnow
 
 
@@ -60,6 +68,9 @@ def create_app(settings: Settings | None = None, collector: Collector | None = N
     async def lifespan(app: FastAPI):
         await collector.startup()
         app.state.collector = collector
+        # Arrival monitoring is an explicit operator action: the service does
+        # not touch watches on start, so a restart preserves them exactly.
+        app.state.arrivals = collector.arrivals
         try:
             yield
         finally:
@@ -90,6 +101,9 @@ def create_app(settings: Settings | None = None, collector: Collector | None = N
             and row["verified_size"] == row["expected_size"] is not None
             and row["verified_sha256"] == row["expected_sha256"]
         )
+
+    def monitor() -> ArrivalMonitor:
+        return collector.arrivals
 
     def view(row, request: Request) -> TaskView:
         base = str(request.base_url).rstrip("/")
@@ -198,6 +212,69 @@ def create_app(settings: Settings | None = None, collector: Collector | None = N
             },
         )
 
+    @app.get(
+        "/arrivals",
+        response_model=list[ArrivalView],
+        description=(
+            "Registered station-day watches with their current delivery status. "
+            "Registration alone never contacts the source."
+        ),
+    )
+    async def list_arrivals():
+        return monitor().views()
+
+    @app.post(
+        "/arrivals",
+        response_model=ArrivalView,
+        status_code=201,
+        responses={200: {"model": ArrivalView}},
+        description=(
+            "Register (or re-register) a station number, date and expected time. "
+            "201 on first registration, 200 when only the due time changed. "
+            "Existing confirmed versions and check state are preserved."
+        ),
+    )
+    async def register_arrival(body: ArrivalRegisterRequest):
+        view, created = monitor().register(body.station, body.date, body.due_at)
+        return JSONResponse(
+            status_code=201 if created else 200,
+            content=view.model_dump(mode="json"),
+        )
+
+    @app.get(
+        "/arrivals/{station}/{date}",
+        response_model=ArrivalView,
+        responses={404: {"model": ErrorResponse}},
+    )
+    async def get_arrival(station: str, date: str):
+        try:
+            return monitor().view(station, date)
+        except KeyError:
+            raise HTTPException(404, detail="arrival watch not found")
+
+    @app.post(
+        "/arrivals/{station}/{date}/check",
+        response_model=ArrivalView,
+        responses={404: {"model": ErrorResponse}},
+        description=(
+            "Re-read the source directory for this watch and return the refreshed "
+            "status. A 404 marks not-arrived (or withdrawn if a version was already "
+            "confirmed); timeouts and 5xx mark unverifiable without erasing the "
+            "confirmed version."
+        ),
+    )
+    async def check_arrival(station: str, date: str):
+        try:
+            view, _seq = await monitor().check(station, date)
+        except KeyError:
+            raise HTTPException(404, detail="arrival watch not found")
+        return view
+
+    @app.post("/arrivals/check", response_model=list[ArrivalView])
+    async def check_all_arrivals():
+        await monitor().check_all()
+        return monitor().views()
+
     @app.get("/")
     async def index(request: Request):
         base = str(request.base_url).rstrip("/")
@@ -216,6 +293,11 @@ def create_app(settings: Settings | None = None, collector: Collector | None = N
                 "POST /tasks/{id}/refresh",
                 "GET /tasks/{id}/events",
                 "GET /tasks/{id}/package",
+                "POST /arrivals {station,date,due_at}",
+                "GET /arrivals",
+                "GET /arrivals/{station}/{date}",
+                "POST /arrivals/{station}/{date}/check",
+                "POST /arrivals/check",
             ],
         }
 

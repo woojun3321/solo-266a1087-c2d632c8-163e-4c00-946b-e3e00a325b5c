@@ -30,7 +30,15 @@ from typing import Any
 
 import httpx
 
+from .arrivals import ArrivalMonitor
 from .config import Settings
+from .directory import (
+    DirectoryMalformed,
+    DirectoryNotFound,
+    DirectoryUnavailable,
+    absolute_url,
+    read_directory,
+)
 from .models import CatalogEntry
 from .store import Store, utcnow
 
@@ -75,6 +83,18 @@ class Collector:
         self._tasks: set[asyncio.Task] = set()
         self._client: httpx.AsyncClient | None = http_client
         self._owns_client = http_client is None
+        self.arrivals: ArrivalMonitor = ArrivalMonitor(
+            self.store,
+            settings.tz,
+            self._http,
+            settings.source_base_url,
+            settings.arrival_check_timeout,
+        )
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None:
+            raise RuntimeError("collector is not started")
+        return self._client
 
     # -- lifecycle -------------------------------------------------------
     async def startup(self) -> None:
@@ -257,8 +277,10 @@ class Collector:
 
     # -- worker ----------------------------------------------------------
     async def _run(self, run: RunningTask) -> None:
+        completed = False
         try:
             await self._collect(run)
+            completed = True
         except Interrupted:
             log.info("task %s interrupted; progress kept", run.task_id)
         except FatalSourceError as exc:
@@ -277,6 +299,15 @@ class Collector:
         finally:
             if self._runs.get(run.task_id) is run:
                 self._runs.pop(run.task_id, None)
+            if completed:
+                row = self.store.get(run.task_id)
+                if row is not None:
+                    # The new check starts after completion, so it may adopt the
+                    # freshly verified identity (and clear pending status).
+                    try:
+                        await self.arrivals.refresh_after_collection(row["station"], row["date"])
+                    except Exception:  # noqa: BLE001 - collection is already durable
+                        log.warning("arrival refresh failed for %s", row["id"], exc_info=True)
 
     def _fail(self, run: RunningTask, message: str, retryable: bool) -> None:
         row = self.store.get(run.task_id)
@@ -358,44 +389,19 @@ class Collector:
     # -- directory -------------------------------------------------------
     async def _read_directory(self, run: RunningTask, station: str, date: str) -> CatalogEntry:
         assert self._client is not None
-        url = f"{self.settings.source_base_url}/directory/{station}/{date}"
         try:
-            response = await self._client.get(url)
-        except httpx.HTTPError as exc:
-            raise TransferError(f"directory request failed: {type(exc).__name__}: {exc}") from exc
-        if response.status_code == 404:
-            raise FatalSourceError("directory entry not found (404)")
-        if response.status_code != 200:
-            raise TransferError(f"directory returned HTTP {response.status_code}")
-        try:
-            payload = response.json()
-            entries = payload["entries"]
-            if not isinstance(entries, list) or not entries:
-                raise ValueError("empty entries")
-            raw = next(
-                (e for e in entries if str(e.get("name", "")).endswith(".tar.gz")),
-                entries[0],
+            return await read_directory(
+                self._client, self.settings.source_base_url, station, date
             )
-            entry = CatalogEntry(
-                station=station,
-                date=date,
-                url=raw.get("url") or f"/packages/{station}/{date}.tar.gz",
-                size=int(raw["size"]),
-                sha256=raw["sha256"],
-                etag=raw["etag"],
-                revision=payload.get("revision") or raw.get("revision"),
-                updated_at=payload.get("updated_at"),
-            )
-        except (KeyError, TypeError, ValueError, AttributeError) as exc:
-            raise FatalSourceError(f"malformed directory entry: {exc}") from exc
-        if entry.size < 0:
-            raise FatalSourceError("directory reports negative size")
-        return entry
+        except DirectoryNotFound as exc:
+            raise FatalSourceError(str(exc)) from exc
+        except DirectoryUnavailable as exc:
+            raise TransferError(str(exc)) from exc
+        except DirectoryMalformed as exc:
+            raise FatalSourceError(str(exc)) from exc
 
     def _absolute(self, url: str) -> str:
-        if url.startswith(("http://", "https://")):
-            return url
-        return f"{self.settings.source_base_url}/{url.lstrip('/')}"
+        return absolute_url(self.settings.source_base_url, url)
 
     def _identity_matches(self, row, entry: CatalogEntry) -> bool:
         return bool(
@@ -618,6 +624,20 @@ class Collector:
             # never exposes an unverified/half package.
             final.unlink(missing_ok=True)
             raise Interrupted()
+
+        # A completed, verified collection is fresher evidence than any
+        # directory check that may be in flight; record it on the watch so a
+        # refresh that switches revisions updates the confirmed identity.
+        self.store.arrival_collected(
+            station,
+            date,
+            sha256=entry.sha256,
+            size=entry.size,
+            etag=entry.etag,
+            revision=entry.revision,
+            url=self._absolute(entry.url),
+            completed_at=utcnow(),
+        )
 
         if part != final:
             part.unlink(missing_ok=True)

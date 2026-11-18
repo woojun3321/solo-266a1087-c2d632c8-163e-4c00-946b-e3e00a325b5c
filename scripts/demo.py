@@ -97,6 +97,47 @@ def main() -> int:
         assert hashlib.sha256(package2.content).hexdigest() == done2["verified_sha256"]
         print("revision switch verified:", done2["source_revision"], done2["verified_sha256"][:12])
         print("events:", [e["event"] for e in client.get(f"{api}/tasks/{task_id}/events").json()])
+
+        # -- arrival monitoring -------------------------------------------
+        print()
+        # Registered after a verified collection: already ready.
+        due = client.post(
+            f"{api}/arrivals",
+            json={"station": args.station, "date": args.date, "due_at": "08:00"},
+        ).json()
+        print("arrival registered:", due["station"], due["date"], due["due_at"], due["status"])
+
+        ready = client.post(f"{api}/arrivals/{args.station}/{args.date}/check").json()
+        print("arrival check:", ready["status"], "source:", ready["source_status"])
+        assert ready["status"] == "ready", ready
+        assert ready["collected"] is True and ready["digest_matches"] is True
+
+        # A station that has never delivered: 404 -> not arrived (overdue here,
+        # since 08:00 on the given date has long passed).
+        absent_station = f"{args.station}0"
+        client.post(
+            f"{source}/admin/fault",
+            json={"station": absent_station, "date": args.date, "mode": "missing"},
+        )
+        client.post(
+            f"{api}/arrivals",
+            json={"station": absent_station, "date": args.date, "due_at": "08:00"},
+        )
+        absent = client.post(f"{api}/arrivals/{absent_station}/{args.date}/check").json()
+        print("absent watch:", absent["status"], "overdue:", absent["overdue"])
+        # A source outage: cannot verify, but nothing already confirmed is lost.
+        client.post(
+            f"{source}/admin/fault",
+            json={"station": args.station, "date": args.date, "mode": "directory_fail"},
+        )
+        degraded = client.post(f"{api}/arrivals/{args.station}/{args.date}/check").json()
+        print("degraded check:", degraded["status"], "-", degraded["last_error"])
+        assert degraded["status"] == "unverifiable"
+        assert degraded["confirmed_sha256"] == ready["confirmed_sha256"]
+        client.post(
+            f"{source}/admin/fault",
+            json={"station": args.station, "date": args.date, "mode": "clear"},
+        )
     return 0
 
 

@@ -36,12 +36,17 @@ class SourceState:
     failing: set[tuple[str, str]] = field(default_factory=set)
     corrupting: set[tuple[str, str]] = field(default_factory=set)
     no_range: set[tuple[str, str]] = field(default_factory=set)
+    missing: set[tuple[str, str]] = field(default_factory=set)
+    failing_directory: set[tuple[str, str]] = field(default_factory=set)
+    slow_directory: set[tuple[str, str]] = field(default_factory=set)
+    directory_delay_seconds: float = 0.0
     requests: list[dict] = field(default_factory=list)
 
     def record(self, method: str, path: str, headers: dict[str, str]) -> None:
         self.requests.append(
             {
                 "method": method,
+                "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                 "path": path,
                 "range": headers.get("range"),
                 "if_range": headers.get("if-range"),
@@ -93,7 +98,15 @@ class DelayRequest(BaseModel):
 class FaultRequest(BaseModel):
     station: str
     date: str
-    mode: str = Field(..., pattern="^(fail|corrupt|no_range|clear)$")
+    mode: str = Field(
+        ...,
+        pattern="^(fail|corrupt|no_range|missing|directory_fail|directory_slow|clear)$",
+        description=(
+            "fail: 503 on the package; corrupt: tampered body; no_range: ignore Range; "
+            "missing: directory and package answer 404; directory_fail: directory "
+            "answers 503; directory_slow: directory stalls without answering"
+        ),
+    )
     @field_validator("station")
     @classmethod
     def valid_station(cls, value: str) -> str:
@@ -177,6 +190,21 @@ async def healthz() -> dict:
 @app.get("/directory/{station}/{date}")
 async def directory(station: str, date: str) -> dict:
     _validate(station, date)
+    key = (station, date)
+    state.record("GET", f"/directory/{station}/{date}", {})
+    if key in state.slow_directory:
+        # Never answers in time: the client must time out and report that the
+        # source cannot be verified.  The realistic "server too slow" failure is
+        # a 504 after a whole number of seconds, which is much kinder to the
+        # event loop than sleeping forever.
+        raise HTTPException(504, "simulated gateway timeout")
+    if key in state.missing:
+        raise HTTPException(404, "no package for this station/date")
+    if key in state.failing_directory:
+        raise HTTPException(503, "simulated directory outage")
+    # Honour the global response delay so a client timeout can be exercised.
+    if state.delay_seconds:
+        await asyncio.sleep(state.delay_seconds)
     entry = _meta(station, date)
     return {
         "station": station,
@@ -230,6 +258,8 @@ async def package(
         request.url.path,
         {"range": range_header or "", "if-range": if_range or ""},
     )
+    if (station, date) in state.missing:
+        raise HTTPException(404, "no package for this station/date")
     if (station, date) in state.failing:
         raise HTTPException(503, "simulated source outage")
     entry = _meta(station, date)
@@ -305,6 +335,9 @@ async def admin_state() -> dict:
         "failing": sorted(f"{s}/{d}" for s, d in state.failing),
         "corrupting": sorted(f"{s}/{d}" for s, d in state.corrupting),
         "no_range": sorted(f"{s}/{d}" for s, d in state.no_range),
+        "missing": sorted(f"{s}/{d}" for s, d in state.missing),
+        "failing_directory": sorted(f"{s}/{d}" for s, d in state.failing_directory),
+        "slow_directory": sorted(f"{s}/{d}" for s, d in state.slow_directory),
         "delay_seconds": state.delay_seconds,
         "chunk_delay_seconds": state.chunk_delay_seconds,
         "recent_requests": state.requests[-50:],
@@ -323,12 +356,21 @@ async def set_fault(body: FaultRequest) -> dict:
     state.failing.discard(key)
     state.corrupting.discard(key)
     state.no_range.discard(key)
+    state.missing.discard(key)
+    state.failing_directory.discard(key)
+    state.slow_directory.discard(key)
     if body.mode == "fail":
         state.failing.add(key)
     elif body.mode == "corrupt":
         state.corrupting.add(key)
     elif body.mode == "no_range":
         state.no_range.add(key)
+    elif body.mode == "missing":
+        state.missing.add(key)
+    elif body.mode == "directory_fail":
+        state.failing_directory.add(key)
+    elif body.mode == "directory_slow":
+        state.slow_directory.add(key)
     return {"station": body.station, "date": body.date, "mode": body.mode}
 
 
@@ -347,5 +389,8 @@ async def reset() -> dict:
     state.failing.clear()
     state.corrupting.clear()
     state.no_range.clear()
+    state.missing.clear()
+    state.failing_directory.clear()
+    state.slow_directory.clear()
     state.requests.clear()
     return {"ok": True}
